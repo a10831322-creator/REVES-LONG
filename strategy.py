@@ -4,7 +4,16 @@ from dataclasses import dataclass
 import os
 
 def env(name, default):
-    return type(default)(os.getenv(name, default))
+    """Variable de entorno con el tipo de `default`. Si está vacía, usa `default`."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    if name.endswith("_FILTER"):      # interruptores: admiten también true/false y si/no
+        raw = {"true": "1", "si": "1", "sí": "1", "false": "0", "no": "0"}.get(raw.lower(), raw)
+    try:
+        return type(default)(raw)
+    except ValueError:
+        raise SystemExit(f"Variable {name}={raw!r} no válida (ejemplo correcto: {default})")
 
 @dataclass
 class Cfg:

@@ -1,12 +1,17 @@
 """Bot de señales: escanea BingX al cierre de cada vela y avisa por Telegram. NO abre órdenes."""
-import json, logging, os, time
+import json, logging, math, os, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import requests
 import exchange
 from strategy import Cfg, TF_MS, env, btc_trend, find_signals, outcome
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# Railway pinta en rojo todo lo que va a stderr: ahí solo los errores
+_info, _errors = logging.StreamHandler(sys.stdout), logging.StreamHandler()
+_info.addFilter(lambda record: record.levelno < logging.ERROR)
+_errors.setLevel(logging.ERROR)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                    handlers=[_info, _errors])
 log = logging.getLogger("bot")
 TOKEN, CHAT = os.getenv("TELEGRAM_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", "")
 TF = env("TIMEFRAME", "15m")
@@ -28,16 +33,38 @@ def save(s):
     tmp.write_text(json.dumps(s))
     tmp.replace(STATE)
 
+http = requests.Session()     # reutiliza la conexión: menos cortes
+_fails = 0
+
 def telegram(method, **data):
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=data, timeout=20)
-        if not r.ok:
-            log.error("Telegram %s: %s %s", method, r.status_code, r.text[:200])
-            return None
-        return r.json()["result"]
-    except requests.RequestException as e:
-        log.error("Telegram %s: %s", method, type(e).__name__)   # sin mostrar el token
-        return None
+    """Los envíos se reintentan; getUpdates no, porque se repite solo a los pocos segundos."""
+    global _fails
+    poll = method == "getUpdates"
+    for attempt in range(1 if poll else 4):
+        if attempt:
+            time.sleep(2 ** attempt)
+        try:
+            r = http.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=data, timeout=20)
+            j = r.json()
+        except (requests.RequestException, ValueError) as e:
+            err = type(e).__name__          # sin mostrar el token
+            continue
+        if r.ok:
+            _fails = 0
+            return j["result"]
+        err = f'{r.status_code} {j.get("description", "")}'
+        if r.status_code == 429:
+            time.sleep(min(j.get("parameters", {}).get("retry_after", 5), 30))
+        elif r.status_code < 500:
+            break
+    _fails += 1
+    if not poll or _fails % 5 == 0:         # un corte suelto al leer comandos no importa
+        log.error("Telegram %s: %s", method, err)
+    return None
+
+def px(x):
+    """Precio con 6 cifras, sin notación científica."""
+    return f"{x:.{max(0, 5 - math.floor(math.log10(abs(x))))}f}" if x else "0"
 
 def send(text):
     return telegram("sendMessage", chat_id=CHAT, text=text)
@@ -52,18 +79,22 @@ def stats(s):
     return (f"Cerradas {len(r)} | acierto {100 * sum(x > 0 for x in r) / len(r):.0f}% | "
             f"neto {sum(r):+.2f}R | PF {pf} | abiertas {len(s['open'])}")
 
-def commands(s):
+def commands(s, extra=None):
     for u in telegram("getUpdates", offset=s["offset"], timeout=0) or []:
         s["offset"] = u["update_id"] + 1
         msg = u.get("message") or {}
         if str(msg.get("chat", {}).get("id")) != CHAT:
             continue
-        cmd = msg.get("text", "").split("@")[0]
-        if cmd == "/stats":
+        words = msg.get("text", "").split() or [""]
+        cmd = words[0].split("@")[0]
+        if extra and cmd in extra:
+            extra[cmd](words[1:])
+        elif cmd == "/stats":
             send(stats(s))
         elif cmd == "/abiertas":
-            send("\n".join(f"{k} {'LONG' if v['side'] == 1 else 'SHORT'} @ {v['entry']:g}"
-                           for k, v in s["open"].items()) or "Ninguna")
+            rows = [f"{k} {'LONG' if v['side'] == 1 else 'SHORT'} @ {px(v['entry'])}" for k, v in s["open"].items()]
+            rows += [f"{k} orden STOP pendiente @ {px(v['entry'])}" for k, v in s.get("pending", {}).items()]
+            send("\n".join(rows) or "Ninguna")
         elif cmd == "/ping":
             send(f"Activo. {TF} modo {cfg.mode} | filtro BTC {cfg.btc} | máx. por lado {cfg.max_side}")
 
@@ -99,7 +130,7 @@ def message(sym, g):
     kind = "compradores" if (g["side"] == 1) == (cfg.mode == "ruptura") else "vendedores"
     return (f"{'🟢 LONG' if g['side'] == 1 else '🔴 SHORT'} {sym} ({TF})\n"
             f"Precio vuelve a la línea de {kind} atrapados ({cfg.mode})\n"
-            f"Línea: {g['line']:g}\nEntrada: {g['entry']:g}\nSL: {g['sl']:g}\nTP: {g['tp']:g}\n"
+            f"Línea: {px(g['line'])}\nEntrada: {px(g['entry'])}\nSL: {px(g['sl'])}\nTP: {px(g['tp'])}\n"
             f"R:R {cfg.rr:g} | posición ≈ {size:.0f} USDT para arriesgar {RISK:g}")
 
 def cycle(s):

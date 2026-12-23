@@ -25,7 +25,8 @@ def _get(path, params=None):
             err = f'{j.get("code")} {j.get("msg")}'
         except (requests.RequestException, ValueError) as e:
             err = str(e)
-        time.sleep(2 ** attempt)
+        if attempt < 3:
+            time.sleep(2 ** attempt)
     raise RuntimeError(f"BingX {path}: {err}")
 
 def is_crypto(symbol):

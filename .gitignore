@@ -1,0 +1,5 @@
+.env
+state.json
+backtest.csv
+__pycache__/
+state_*.json
